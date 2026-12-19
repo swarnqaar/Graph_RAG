@@ -102,9 +102,19 @@ class RepoLoader:
             if len([p for p in parsed.path.split("/") if p]) < 2:
                 raise RepoError("Repository URL must look like https://github.com/<owner>/<repo>")
             return
-        if self.s.allow_local_repos and (parsed.scheme in ("file", "") and Path(parsed.path or repo_url).exists()):
-            return
+        if self.s.allow_local_repos:
+            if parsed.scheme == "file":
+                local = parsed.path.lstrip("/") if os.name == "nt" else parsed.path
+            elif parsed.scheme == "" or len(parsed.scheme) == 1:  # "" = posix path, 1 char = Windows drive letter
+                local = repo_url
+            else:
+                local = None
+            if local and Path(local).exists():
+                return
         raise RepoError("Only https:// repository URLs on allowed hosts are supported")
+        """if self.s.allow_local_repos and (parsed.scheme in ("file", "") and Path(parsed.path or repo_url).exists()):
+            return
+        raise RepoError("Only https:// repository URLs on allowed hosts are supported")"""
 
     def _auth_url(self, repo_url: str) -> str:
         if self.s.github_token and repo_url.startswith("https://") and "@" not in repo_url.split("/")[2]:
