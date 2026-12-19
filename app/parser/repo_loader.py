@@ -14,8 +14,9 @@ from typing import Iterator, Optional
 from urllib.parse import urlparse
 
 import pathspec
-from git import Git
-from git.exc import GitCommandError
+import stat
+import subprocess
+from git import Repo
 from loguru import logger
 
 from app.config import Settings
@@ -48,6 +49,9 @@ def _make_spec(lines: list[str]) -> pathspec.PathSpec:
     spec_cls = getattr(pathspec, "GitIgnoreSpec", None)  # pathspec >= 0.11 (exact git semantics)
     return spec_cls.from_lines(lines) if spec_cls else pathspec.PathSpec.from_lines("gitwildmatch", lines)
 
+def _force_remove(func, path, _exc_info) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
 
 class RepoError(Exception):
     """Raised for guardrail violations or git failures (message is safe to show to API clients)."""
@@ -92,6 +96,19 @@ class RepoLoader:
     def __init__(self, settings: Settings):
         self.s = settings
 
+    def _git(self, args: list[str], timeout: int) -> str:
+        """Run git with a real, cross-platform timeout."""
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+        try:
+            p = subprocess.run(["git", *args], env=env, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RepoError(f"git {args[0]} exceeded {timeout}s timeout") from None
+        except FileNotFoundError:
+            raise RepoError("git executable not found on PATH") from None
+        if p.returncode != 0:
+            raise RepoError(f"git {args[0]} failed: {self._scrub(p.stderr)[-400:]}")
+        return p.stdout
+
     # ------------------------------------------------------------------ url handling
     def validate_url(self, repo_url: str) -> None:
         parsed = urlparse(repo_url)
@@ -128,14 +145,14 @@ class RepoLoader:
     def remote_head_sha(self, repo_url: str, branch: Optional[str]) -> Optional[str]:
         """Cheap `git ls-remote` used for incremental re-indexing; returns None on any failure."""
         try:
-            out = Git().ls_remote(self._auth_url(repo_url), branch or "HEAD", kill_after_timeout=30,
-                                  env={"GIT_TERMINAL_PROMPT": "0"})
-            for line in out.splitlines():
-                sha, _, ref = line.partition("\t")
-                if branch is None or ref.endswith(f"/{branch}") or ref == branch:
-                    return sha.strip()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("ls-remote failed: {}", self._scrub(str(exc)))
+            out = self._git(["ls-remote", self._auth_url(repo_url), branch or "HEAD"], 30)
+        except RepoError as exc:
+            logger.warning("ls-remote failed: {}", exc)
+            return None
+        for line in out.splitlines():
+            sha, _, ref = line.partition("\t")
+            if branch is None or ref.endswith(f"/{branch}") or ref == branch:
+                return sha.strip()
         return None
 
     @contextmanager
@@ -144,23 +161,20 @@ class RepoLoader:
         self.validate_url(repo_url)
         tmp = Path(tempfile.mkdtemp(prefix="rgr-"))
         dest = tmp / "repo"
-        cmd = ["git", "clone", "--depth", "1", "--single-branch", "--no-tags", "--filter=blob:limit=2m"]
+        args = ["clone", "--depth", "1", "--single-branch", "--no-tags"]
         if branch:
-            cmd += ["--branch", branch]
-        cmd += ["--", self._auth_url(repo_url), str(dest)]
+            args += ["--branch", branch]
+        args += ["--", self._auth_url(repo_url), str(dest)]
+        repo = None
         try:
             logger.info("cloning {} (branch={})", repo_url, branch)
-            Git(str(tmp)).execute(cmd, kill_after_timeout=self.s.clone_timeout_seconds,
-                                  env={"GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"})
-            sha = Git(str(dest)).rev_parse("HEAD").strip()
-            yield dest, sha
-        except GitCommandError as exc:
-            msg = self._scrub(str(exc))
-            if "Timeout" in msg or "timed out" in msg.lower():
-                raise RepoError(f"git clone exceeded {self.s.clone_timeout_seconds}s timeout") from None
-            raise RepoError(f"git clone failed: {msg[-400:]}") from None
+            self._git(args, self.s.clone_timeout_seconds)
+            repo = Repo(dest)
+            yield dest, repo.head.commit.hexsha
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            if repo is not None:
+                repo.close()  # release file handles, required before deleting on Windows
+            shutil.rmtree(tmp, onerror=_force_remove)
 
     # ------------------------------------------------------------------ filtering
     def _load_gitignores(self, root: Path) -> dict[str, pathspec.PathSpec]:
